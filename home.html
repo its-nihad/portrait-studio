@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Studio | PortraitStudio</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{background:#26313d;color:#f2eee8;font-family:"Avenir Next","Segoe UI",sans-serif;padding:20px}
+header{max-width:960px;margin:0 auto 20px}
+header a{color:inherit;text-decoration:none;font:600 1.1rem Didot,"Bodoni MT",Georgia,serif}
+main{max-width:960px;margin:auto;display:grid;grid-template-columns:1fr 300px;gap:28px;align-items:start}
+.stage{display:grid;place-items:center;min-height:360px;background:#1b232d;border-radius:12px;padding:14px}
+canvas{max-width:100%;max-height:78vh;touch-action:none;cursor:crosshair;display:none}
+label{display:block;font-size:.9rem;margin-bottom:14px}
+input[type=range]{width:100%;accent-color:#ffd9a0}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 18px}
+button,.pick{border:1px solid #66768a;background:none;color:inherit;padding:9px 14px;border-radius:30px;font:inherit;font-size:.85rem;cursor:pointer}
+button[aria-pressed=true],.primary{background:#ffd9a0;border-color:#ffd9a0;color:#26313d;font-weight:700}
+.pick{display:inline-block;margin:0;text-align:center}
+.pick input{position:absolute;opacity:0;width:1px}
+.pick:focus-within{outline:3px solid #fff}
+button:disabled{opacity:.4}
+@media(max-width:720px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header><a href="index.html">PortraitStudio</a></header>
+<main>
+<div class="stage">
+<label class="pick primary" id="empty">Choose a photo<input type="file" accept="image/*"></label>
+<canvas id="c" width="1080" height="1350" aria-label="Portrait preview"></canvas>
+</div>
+<section>
+<label class="pick">Change photo<input type="file" accept="image/*"></label>
+<div class="row" id="tools">
+<button data-t="move" aria-pressed="true">Move focus</button>
+<button data-t="add" aria-pressed="false">Keep brush</button>
+<button data-t="erase" aria-pressed="false">Blur brush</button>
+</div>
+<label>Focus width<input type="range" id="fw" min="10" max="60" value="30"></label>
+<label>Focus height<input type="range" id="fh" min="15" max="75" value="48"></label>
+<label>Zoom<input type="range" id="zoom" min="100" max="250" value="100"></label>
+<div class="row" id="bg">
+<button data-b="blur" aria-pressed="true">Blur</button>
+<button data-b="#7d8794" aria-pressed="false">Grey</button>
+<button data-b="#a87562" aria-pressed="false">Clay</button>
+<button data-b="#171b22" aria-pressed="false">Night</button>
+</div>
+<label>Background blur<input type="range" id="blur" min="0" max="20" value="8"></label>
+<label>Studio light<input type="range" id="light" min="0" max="100" value="35"></label>
+<label>Vignette<input type="range" id="vig" min="0" max="100" value="40"></label>
+<label><input type="checkbox" id="mono"> Black and white</label>
+<div class="row">
+<button id="undo">Undo brush</button>
+<button class="primary" id="save" disabled>Save portrait</button>
+</div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id), c=$('c'), x=c.getContext('2d'), W=1080, H=1350;
+const make=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+const sub=make(W,H), sx=sub.getContext('2d'), mask=make(W,H), mx=mask.getContext('2d');
+let img, tool='move', bg='blur', focus, strokes=[], live=null, queued=false;
+
+// source crop for the 4:5 frame
+function crop(){
+  const s=Math.max(W/img.width,H/img.height)*$('zoom').value/100, w=W/s, h=H/s;
+  return {s,w,h,x:(img.width-w)/2,y:(img.height-h)/2};
+}
+// manual box blur, so it also works where canvas filters don't
+function blurred(k,r){
+  const w=360,h=450,t=make(w,h),g=t.getContext('2d',{willReadFrequently:true});
+  g.drawImage(img,k.x,k.y,k.w,k.h,0,0,w,h);
+  if(!r) return null;
+  const d=g.getImageData(0,0,w,h), a=d.data, b=new Uint8ClampedArray(a.length);
+  const pass=(src,dst,len,lines,step,line)=>{
+    for(let l=0;l<lines;l++) for(let ch=0;ch<4;ch++){
+      const at=i=>src[l*line+Math.min(len-1,Math.max(0,i))*step+ch];
+      let sum=0; for(let i=-r;i<=r;i++) sum+=at(i);
+      for(let i=0;i<len;i++){dst[l*line+i*step+ch]=sum/(2*r+1); sum+=at(i+r+1)-at(i-r);}
+    }
+  };
+  for(let n=0;n<2;n++){pass(a,b,w,h,4,w*4); pass(b,a,h,w,w*4,4);}
+  g.putImageData(d,0,0); return t;
+}
+function drawMask(k){
+  mx.clearRect(0,0,W,H);
+  mx.save();
+  mx.translate((focus.x-k.x)*k.s,(focus.y-k.y)*k.s);
+  mx.scale($('fw').value/100*W,$('fh').value/100*H);
+  const g=mx.createRadialGradient(0,0,.6,0,0,1.15);
+  g.addColorStop(0,'#000'); g.addColorStop(1,'#0000');
+  mx.fillStyle=g; mx.fillRect(-2,-2,4,4);
+  mx.restore();
+  for(const s of strokes){
+    mx.globalCompositeOperation=s.erase?'destination-out':'source-over';
+    for(const p of s.points){
+      const px=(p.x-k.x)*k.s, py=(p.y-k.y)*k.s, R=s.r*k.s;
+      const d=mx.createRadialGradient(px,py,R*.4,px,py,R);
+      d.addColorStop(0,'#000'); d.addColorStop(1,'#0000');
+      mx.fillStyle=d; mx.fillRect(px-R,py-R,R*2,R*2);
+    }
+  }
+  mx.globalCompositeOperation='source-over';
+}
+function glow(cx,cy,r,a,b,mode){
+  const g=x.createRadialGradient(cx,cy,0,cx,cy,r);
+  g.addColorStop(0,a); g.addColorStop(1,b);
+  x.globalCompositeOperation=mode; x.fillStyle=g; x.fillRect(0,0,W,H);
+  x.globalCompositeOperation='source-over';
+}
+function render(){
+  queued=false; if(!img) return;
+  const k=crop(), full=[img,k.x,k.y,k.w,k.h,0,0,W,H];
+  if(bg==='blur'){
+    const b=blurred(k,+$('blur').value);
+    b?x.drawImage(b,0,0,W,H):x.drawImage(...full);
+  }else{
+    x.fillStyle=bg; x.fillRect(0,0,W,H);
+    glow(W/2,H*.35,H*.8,'#ffffff55','#0006','source-over');
+  }
+  drawMask(k);
+  sx.clearRect(0,0,W,H); sx.drawImage(...full);
+  sx.globalCompositeOperation='destination-in'; sx.drawImage(mask,0,0);
+  sx.globalCompositeOperation='source-over';
+  x.drawImage(sub,0,0);
+  const l=$('light').value/100;
+  glow(W*.3,H*.25,H*.7,`rgba(255,217,160,${l})`,'rgba(255,217,160,0)','soft-light');
+  glow(W/2,H*.45,H*.75,'#fff',`rgb(${Array(3).fill(255-$('vig').value*2)})`,'multiply');
+  if($('mono').checked){x.fillStyle='#000';x.globalCompositeOperation='saturation';x.fillRect(0,0,W,H);x.globalCompositeOperation='source-over';}
+}
+const update=()=>{if(!queued){queued=true;requestAnimationFrame(render);}};
+
+document.querySelectorAll('input[type=file]').forEach(f=>f.onchange=()=>{
+  const file=f.files[0]; if(!file) return;
+  const url=URL.createObjectURL(file), i=new Image();
+  i.onload=()=>{
+    img=i; strokes=[]; $('zoom').value=100;
+    focus={x:i.width/2,y:i.height*.55};
+    c.style.display='block'; $('empty').style.display='none'; $('save').disabled=false;
+    URL.revokeObjectURL(url); update();
+  };
+  i.onerror=()=>alert('That file could not be opened. Try a JPG or PNG.');
+  i.src=url; f.value='';
+});
+function point(e){
+  const r=c.getBoundingClientRect(), k=crop();
+  return {x:k.x+(e.clientX-r.left)/r.width*W/k.s, y:k.y+(e.clientY-r.top)/r.height*H/k.s};
+}
+function apply(e){
+  const p=point(e);
+  if(tool==='move') focus=p; else live.points.push(p);
+  update();
+}
+c.onpointerdown=e=>{
+  c.setPointerCapture(e.pointerId);
+  live={erase:tool==='erase',r:45/crop().s,points:[]};
+  if(tool!=='move') strokes.push(live);
+  apply(e);
+};
+c.onpointermove=e=>{if(live) apply(e);};
+c.onpointerup=c.onpointercancel=()=>live=null;
+function group(id,key,set){
+  $(id).onclick=e=>{
+    const b=e.target.closest('button'); if(!b) return;
+    [...$(id).children].forEach(o=>o.setAttribute('aria-pressed',o===b));
+    set(b.dataset[key]); update();
+  };
+}
+group('tools','t',v=>tool=v);
+group('bg','b',v=>bg=v);
+document.querySelectorAll('input[type=range],#mono').forEach(i=>i.oninput=update);
+$('undo').onclick=()=>{strokes.pop();update();};
+$('save').onclick=()=>{
+  render();
+  c.toBlob(b=>{
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(b); a.download='portrait.jpg'; a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  },'image/jpeg',.93);
+};
+</script>
+</body>
+</html>
